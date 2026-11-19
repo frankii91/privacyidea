@@ -1227,9 +1227,12 @@ def synchronize():
         org_all_data = request.all_data
         for serial in container_dict["tokens"]["add"]:
             try:
-                # token rollover + get enroll url
+                # Preserve existing TOTP credentials unless the operator initiated container rollover.
                 request.all_data = org_all_data
-                enroll_url = regenerate_enroll_url(serial, request, g)
+                enroll_url = regenerate_enroll_url(
+                    serial, request, g,
+                    rollover=container.registration_state == RegistrationState.ROLLOVER_COMPLETED,
+                )
                 if enroll_url:
                     enroll_info.append(enroll_url)
                 else:

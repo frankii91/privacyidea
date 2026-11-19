@@ -3,6 +3,7 @@
 import base64
 import json
 from datetime import datetime, timezone, timedelta
+from urllib.parse import parse_qs, urlparse
 
 import mock
 import passlib
@@ -21,6 +22,7 @@ from privacyidea.lib.smsprovider.FirebaseProvider import FirebaseConfig
 from privacyidea.lib.smsprovider.SMSProvider import set_smsgateway
 from privacyidea.lib.token import (get_one_token, get_tokens)
 from privacyidea.lib.token import init_token
+from privacyidea.lib.tokenrolloutstate import RolloutState
 from privacyidea.lib.tokens.pushtoken import PushAction
 from privacyidea.lib.user import User
 from tests.test_lib_tokencontainer import MockSmartphone
@@ -979,10 +981,12 @@ class APIContainerSynchronization(APIContainerTest):
         smartphone.add_token(hotp)
         totp = init_token({"genkey": "1", "type": "totp", "otplen": 8, "hashlib": "sha256", "timeStep": 60})
         smartphone.add_token(totp)
+        totp_secret = totp.token.get_otpkey().getKey()
         sms = init_token({"type": "sms", "phone": "0123456789"})
         smartphone.add_token(sms)
         daypassword = init_token({"genkey": "1", "type": "daypassword", "hashlib": "sha256", "timeStep": 60})
         smartphone.add_token(daypassword)
+        set_policy("verify_totp", scope=SCOPE.ENROLL, action={PolicyAction.VERIFY_ENROLLMENT: "totp"})
 
         # Challenge
         scope = "https://pi.net/container/synchronize"
@@ -1013,7 +1017,18 @@ class APIContainerSynchronization(APIContainerTest):
         self.assertEqual(3, len(tokens))
 
         # check token properties
-        # new tokens are rolled over: enrollment settings need to be the same and not reset to defaults
+        # Ordinary synchronization must keep TOTP valid in previously enrolled applications.
+        synchronized_totp = get_one_token(serial=totp.get_serial())
+        self.assertEqual(totp_secret, synchronized_totp.token.get_otpkey().getKey())
+        self.assertEqual(RolloutState.ENROLLED, synchronized_totp.rollout_state)
+        totp_url = next(url for url in tokens if urlparse(url).netloc == "totp")
+        exported_params = parse_qs(urlparse(totp_url).query)
+        self.assertEqual(["8"], exported_params["digits"])
+        self.assertEqual(["SHA256"], exported_params["algorithm"])
+        self.assertEqual(["60"], exported_params["period"])
+        exported_secret = exported_params["secret"][0]
+        exported_key = base64.b32decode(exported_secret + "=" * (-len(exported_secret) % 8))
+        self.assertEqual(totp_secret, exported_key.hex().encode())
         hotp_dict = hotp.get_as_dict()
         self.assertEqual(8, hotp_dict["otplen"])
         self.assertEqual("sha256", hotp_dict["info"]["hashlib"])
@@ -1026,6 +1041,7 @@ class APIContainerSynchronization(APIContainerTest):
         daypw_dict = daypassword.get_as_dict()
         self.assertEqual("sha256", daypw_dict["info"]["hashlib"])
         self.assertEqual("60", daypw_dict["info"]["timeStep"])
+        delete_policy("verify_totp")
 
     def test_33_synchronize_smartphone_missing_token_enroll_policies(self):
         # Registration
@@ -1625,7 +1641,11 @@ class APIContainerSynchronization(APIContainerTest):
         self.assert_audit_entry('POST /token/init', success=1)
         initial_enroll_url = result["detail"]["googleurl"]["value"]
         hotp = get_one_token(serial=result["detail"]["serial"])
+        initial_secret = hotp.token.get_otpkey().getKey()
         smartphone.add_token(hotp)
+        totp = init_token({"genkey": True, "type": "totp"})
+        initial_totp_secret = totp.token.get_otpkey().getKey()
+        smartphone.add_token(totp)
 
         set_policy("policy", scope=SCOPE.CONTAINER, action={PolicyAction.CONTAINER_SERVER_URL: "https://new-pi.net/",
                                                             PolicyAction.CONTAINER_REGISTRATION_TTL: 36})
@@ -1698,8 +1718,10 @@ class APIContainerSynchronization(APIContainerTest):
         container_dict_server = json.loads(decrypt_aes(container_dict_server_enc, shared_key,
                                                        result["result"]["value"]["encryption_params"]).decode("utf-8"))
         token_diff = container_dict_server["tokens"]
-        self.assertEqual(1, len(token_diff["add"]))
+        self.assertEqual(2, len(token_diff["add"]))
         self.assertNotEqual(initial_enroll_url, token_diff["add"][0])
+        self.assertNotEqual(initial_secret, get_one_token(serial=hotp.get_serial()).token.get_otpkey().getKey())
+        self.assertNotEqual(initial_totp_secret, get_one_token(serial=totp.get_serial()).token.get_otpkey().getKey())
         self.assertEqual(0, len(token_diff["update"]))
 
         # smartphone got new token secrets: rollover completed

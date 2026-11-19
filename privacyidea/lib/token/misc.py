@@ -111,10 +111,13 @@ def get_dynamic_policy_definitions(scope: str | None = None) -> dict:
     return pol
 
 
-def regenerate_enroll_url(serial: str, request: Request, g: Any) -> str | None:
+def regenerate_enroll_url(serial: str, request: Request, g: Any, rollover: bool = True) -> str | None:
     """
-    Performs a rollover for the token with the given serial number and returns the new enroll URL.
+    Returns an enrollment URL, optionally rolling over the token credentials.
     Loads the configurations from the policies.
+
+    Ordinary container synchronization passes rollover=False to preserve existing TOTP secrets.
+    Explicit container rollover and other token types still regenerate enrollment credentials.
 
     Returns None if the token type does not support enrollment URLs.
     """
@@ -144,8 +147,12 @@ def regenerate_enroll_url(serial: str, request: Request, g: Any) -> str | None:
         log.warning(f"{ex}")
 
     params = request.all_data
-    params.update({"genkey": True, "rollover": True})
     params["policies"] = g.policies
+    if not rollover and token.get_type() == "totp":
+        # Transferring an existing credential must not restart its enrollment.
+        return token.get_enroll_url(token_owner, {**params, "otplen": token.token.otplen})
+
+    params.update({"genkey": True, "rollover": True})
     token = init_token(params)
     enroll_url = token.get_enroll_url(token_owner, params)
 
